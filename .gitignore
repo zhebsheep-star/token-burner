@@ -1,0 +1,21 @@
+# 本地配置：含 API Key，绝不提交
+tokenburner.ini
+*.ini
+
+# 运行与测试产物
+report.json
+burn.jsonl
+render.png
+render.txt
+models.png
+models.txt
+paste.txt
+paste2.txt
+ctxmenu.png
+smoke.txt
+addr.png
+app.res
+
+# Python
+__pycache__/
+*.pyc
