@@ -1,38 +1,43 @@
-# Token Burner build script
-# usage: powershell -ExecutionPolicy Bypass -File build.ps1
-
+param([string]$Toolchain = $env:MINGW_BIN, [switch]$Test)
 $ErrorActionPreference = 'Stop'
-$root = Split-Path -Parent $MyInvocation.MyCommand.Path
-Push-Location $root
-
-$bin = (Resolve-Path (Join-Path $root '..\..\tools\w64devkit\v2.12.1\w64devkit\bin')).Path
-$gpp = Join-Path $bin 'g++.exe'
-$windres = Join-Path $bin 'windres.exe'
-
-if (-not (Test-Path $gpp)) {
-    Write-Error "no compiler at $gpp (install w64devkit or edit this script)"
+$oldPath = $env:Path
+Push-Location $PSScriptRoot
+try {
+    if (-not $Toolchain -and -not (Get-Command g++.exe -ErrorAction SilentlyContinue)) {
+        $Toolchain = Join-Path $PSScriptRoot '..\..\tools\w64devkit\v2.12.1\w64devkit\bin'
+    }
+    if ($Toolchain) { $env:Path = "$Toolchain;$env:Path" }
+    foreach ($tool in 'g++.exe','windres.exe') {
+        if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
+            throw "Install MinGW-w64 and pass -Toolchain <bin directory>. Missing $tool"
+        }
+    }
+    windres.exe app.rc -O coff -o app.res
+    if ($LASTEXITCODE) { throw "Resource compiler failed" }
+    g++.exe -std=c++17 -O2 -Wall -Wextra -municode -mwindows -DUNICODE -D_UNICODE -static -s `
+        -o TokenBurner.exe main.cpp app.res -lwinhttp -lgdiplus -lgdi32 -luser32 `
+        -lole32 -luuid -lcomctl32 -lcomdlg32 -ldwmapi
+    if ($LASTEXITCODE) { throw "Compiler failed" }
+    foreach ($mode in 'render-test','smoke','ui-test') {
+        $process = Start-Process -FilePath "$PSScriptRoot\TokenBurner.exe" -ArgumentList "--$mode" `
+            -WorkingDirectory $PSScriptRoot -WindowStyle Hidden -Wait -PassThru
+        if ($process.ExitCode) { throw "$mode failed ($($process.ExitCode))" }
+    }
+    Get-Content render.txt,smoke.txt
+    Copy-Item -LiteralPath TokenBurner.exe -Destination ..\TokenBurner.exe -Force
+    Copy-Item -LiteralPath render.png -Destination ..\preview\ui-v3.png -Force
+    Write-Host 'Built TokenBurner.exe and preview/ui-v3.png'
+    if ($Test) {
+        g++.exe -std=c++17 -Wall -Wextra -DUNICODE -D_UNICODE -static -s ../tests/engine.cpp `
+            -o engine-tests.exe -lwinhttp -lgdiplus -lgdi32 -luser32 -lole32 -luuid
+        if ($LASTEXITCODE) { throw "Engine test build failed" }
+        Set-Location ..
+        python tests/run_native.py
+        if ($LASTEXITCODE) { throw "Native tests failed" }
+        python -m unittest discover -s tests -v
+        if ($LASTEXITCODE) { throw "CLI tests failed" }
+    }
+} finally {
+    $env:Path = $oldPath
+    Pop-Location
 }
-
-Write-Host '[1/3] windres...' -ForegroundColor Cyan
-& $windres app.rc -O coff -o app.res
-if ($LASTEXITCODE -ne 0) { Write-Error 'windres failed' }
-
-Write-Host '[2/3] g++ ...' -ForegroundColor Cyan
-& $gpp -std=c++17 -O2 -municode -mwindows -DUNICODE -D_UNICODE `
-    -o TokenBurner.exe main.cpp app.res `
-    -lwinhttp -lgdiplus -lgdi32 -luser32 -lole32 -luuid -lcomctl32
-if ($LASTEXITCODE -ne 0) { Write-Error 'g++ failed' }
-
-Write-Host '[3/3] offscreen self-test...' -ForegroundColor Cyan
-Remove-Item render.png, render.txt -ErrorAction SilentlyContinue
-$p = Start-Process -FilePath (Join-Path $root 'TokenBurner.exe') -ArgumentList '--render-test' -PassThru -Wait
-if ($p.ExitCode -ne 0) { Write-Error "self-test failed exit=$($p.ExitCode)" }
-if (Test-Path (Join-Path $root 'render.txt')) {
-    Get-Content (Join-Path $root 'render.txt') -Encoding UTF8 | Select-Object -First 1
-}
-
-$exe = Get-Item (Join-Path $root 'TokenBurner.exe')
-Write-Host ''
-Write-Host "OK  $($exe.FullName)" -ForegroundColor Green
-Write-Host ("size  {0:N0} bytes" -f $exe.Length)
-Pop-Location

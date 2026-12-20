@@ -1,26 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""
-token-burner — 单纯消耗 token 的循环器（不是压测）
-
-设计约束：
-  * 单线程串行，一次只有一个在途请求，绝不并发。
-  * 每次调用之间有 --sleep 间隔，没有连接洪泛、没有连接复用轰炸。
-  * 目标是"token 计数"单调上涨，不是打满 QPS 或打死服务。
-
-四种烧法：
-  fresh   每轮重置上下文。prompt 恒定，只烧 completion。速率最稳、最省钱。
-  echo    保留整段对话历史。prompt 随轮次线性膨胀，completion 恒定。
-  stuff   每轮把上一轮输出复制 N 份塞回去。prompt 每轮 ×N，爆炸式。
-  fork    每轮命令模型"逐字复述全部内容再扩写"。prompt+completion 双爆炸。
-
-用法：
-  python burn.py --provider fake --mode fork --rounds 6
-  python burn.py --provider deepseek --key sk-xxx --mode fork --rounds 20 --max-tokens 8192
-  python burn.py --provider openai --mode echo --duration 600 --budget 5000000
-
-Ctrl+C 随时停，会正常打印报表。
-"""
+"""Token Burner · 单线程用量统计。使用 --provider fake 离线运行。"""
 from __future__ import annotations
 
 import argparse
@@ -28,10 +8,11 @@ import json
 import os
 import random
 import signal
-import string
+import math
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
@@ -43,38 +24,9 @@ from typing import Any
 STOP = False
 
 
-def _init_console() -> None:
-    """Windows 控制台编码兜底：代码页 65001 就用 UTF-8，否则至少别抛 UnicodEncodeError。"""
-    if os.name != "nt":
-        return
-    cp = ""
-    try:
-        cp = os.popen("chcp").read().strip().split()[-1]
-    except Exception:
-        pass
-    for stream in (sys.stdout, sys.stderr):
-        try:
-            if cp == "65001":
-                stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
-            else:
-                stream.reconfigure(errors="replace")  # type: ignore[attr-defined]
-        except Exception:
-            pass
-
-
-_init_console()
-
-
 def _sigint(_signum, _frame):
     global STOP
     STOP = True
-
-
-signal.signal(signal.SIGINT, _sigint)
-try:  # Windows 上 Ctrl+Break 也给个优雅退出
-    signal.signal(signal.SIGBREAK, _sigint)  # type: ignore[attr-defined]
-except Exception:
-    pass
 
 
 def fmt(n: float) -> str:
@@ -104,8 +56,9 @@ class Ledger:
     completion: int = 0
     calls: int = 0
     errors: int = 0
+    failed: bool = False
     cost: float = 0.0
-    t0: float = field(default_factory=time.time)
+    t0: float = field(default_factory=time.monotonic)
     rows: list[dict[str, Any]] = field(default_factory=list)
 
     @property
@@ -125,7 +78,7 @@ class Ledger:
                 "completion_tokens": c,
                 "total_tokens": p + c,
                 "cost_usd": round(usd, 6),
-                "elapsed_s": round(time.time() - self.t0, 2),
+                "elapsed_s": round(time.monotonic() - self.t0, 2),
             }
         )
 
@@ -137,10 +90,11 @@ class Ledger:
         )
 
     def report(self) -> dict[str, Any]:
-        wall = time.time() - self.t0
+        wall = time.monotonic() - self.t0
         return {
             "calls": self.calls,
             "errors": self.errors,
+            "failed": self.failed,
             "prompt_tokens": self.prompt,
             "completion_tokens": self.completion,
             "total_tokens": self.total,
@@ -196,15 +150,66 @@ PRESETS: dict[str, dict[str, str]] = {
 }
 
 
-def post_json(url: str, body: dict, headers: dict, timeout: float) -> dict:
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def post(url: str, body: dict, headers: dict, timeout: float):
     req = urllib.request.Request(
-        url,
-        data=json.dumps(body).encode("utf-8"),
-        headers={"Content-Type": "application/json", **headers},
-        method="POST",
+        url, data=json.dumps(body, ensure_ascii=False).encode(),
+        headers={"Content-Type": "application/json", **headers}, method="POST"
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    return urllib.request.build_opener(NoRedirect()).open(req, timeout=timeout)
+
+
+def post_json(url: str, body: dict, headers: dict, timeout: float) -> dict:
+    with post(url, body, headers, timeout) as resp:
+        return json.load(resp)
+
+
+def unpack(text, usage, messages):
+    p = usage.get("input_tokens", usage.get("prompt_tokens"))
+    c = usage.get("output_tokens", usage.get("completion_tokens"))
+    if not text and (p is None or c is None):
+        raise ValueError("响应中缺少文本和用量")
+    p = est_prompt_tokens(messages) if p is None else int(p)
+    c = (len(text.encode()) + 2) // 3 if c is None else int(c)
+    if p < 0 or c < 0:
+        raise ValueError("用量不能为负数")
+    return text, p, c
+
+
+def call_responses_wire(cfg, messages, max_tokens):
+    data = {"model": cfg.model, "stream": True, "input": messages,
+            "temperature": cfg.temperature, "max_output_tokens": max_tokens}
+    headers = {"Accept": "text/event-stream"}
+    if cfg.key:
+        headers["Authorization"] = f"Bearer {cfg.key}"
+    chunks = []
+    with post(cfg.base.rstrip("/") + "/responses", data, headers, cfg.timeout) as resp:
+        for line in resp:
+            if not line.startswith(b"data:"):
+                continue
+            raw = line[5:].strip()
+            if raw == b"[DONE]":
+                break
+            event = json.loads(raw)
+            kind = event.get("type")
+            if kind == "response.output_text.delta":
+                chunks.append(event["delta"])
+            elif kind in ("error", "response.failed"):
+                break
+            elif kind in ("response.completed", "response.incomplete"):
+                result = event["response"]
+                if kind == "response.incomplete" and (result.get("incomplete_details") or {}).get("reason") != "max_output_tokens":
+                    break
+                text = "".join(chunks) or "".join(
+                    part.get("text", "") for item in result.get("output", [])
+                    for part in item.get("content", [])
+                )
+                return unpack(text, result.get("usage") or {}, messages)
+    raise ValueError("流式响应未正常结束")
 
 
 def call_openai_wire(cfg, messages: list[dict], max_tokens: int) -> tuple[str, int, int]:
@@ -220,16 +225,8 @@ def call_openai_wire(cfg, messages: list[dict], max_tokens: int) -> tuple[str, i
     if cfg.stop_after:
         body["stop"] = cfg.stop_after
     data = post_json(url, body, headers, cfg.timeout)
-    choices = data.get("choices") or [{}]
-    content = (choices[0].get("message") or {}).get("content") or ""
-    usage = data.get("usage") or {}
-    p = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
-    c = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
-    if p == 0:  # 后端没回 usage 就退化成字符估算
-        p = max(1, sum(len(m["content"]) for m in messages) // 4)
-    if c == 0:
-        c = max(1, len(content) // 4)
-    return content, p, c
+    content = data["choices"][0]["message"].get("content") or ""
+    return unpack(content, data.get("usage") or {}, messages)
 
 
 def _sanitize_turns(chat: list[dict]) -> list[dict]:
@@ -249,7 +246,8 @@ def _sanitize_turns(chat: list[dict]) -> list[dict]:
 
 
 def call_anthropic_wire(cfg, messages: list[dict], max_tokens: int) -> tuple[str, int, int]:
-    url = cfg.base.rstrip("/") + "/v1/messages"
+    root = cfg.base.rstrip("/")
+    url = root + ("/messages" if root.endswith("/v1") else "/v1/messages")
     headers = {"x-api-key": cfg.key, "anthropic-version": "2023-06-01"}
     system = "\n".join(m["content"] for m in messages if m["role"] == "system")
     chat = _sanitize_turns([m for m in messages if m["role"] != "system"])
@@ -263,31 +261,22 @@ def call_anthropic_wire(cfg, messages: list[dict], max_tokens: int) -> tuple[str
     if cfg.temperature is not None:
         body["temperature"] = cfg.temperature
     data = post_json(url, body, headers, cfg.timeout)
-    blocks = data.get("content") or []
-    content = "".join(b.get("text", "") for b in blocks if b.get("type") == "text")
-    usage = data.get("usage") or {}
-    p = int(usage.get("input_tokens") or 0)
-    c = int(usage.get("output_tokens") or 0)
-    if p == 0:
-        p = max(1, sum(len(m["content"]) for m in messages) // 4)
-    if c == 0:
-        c = max(1, len(content) // 4)
-    return content, p, c
+    content = "".join(b.get("text", "") for b in data["content"] if b.get("type") == "text")
+    return unpack(content, data.get("usage") or {}, messages)
 
 
 def call_fake(cfg, messages: list[dict], max_tokens: int) -> tuple[str, int, int]:
     """离线自检后端：不联网，按字符数模拟 usage，返回结构跟真实响应一致。"""
-    chars = sum(len(m["content"]) for m in messages)
-    p = max(1, chars // 4)
+    p = est_prompt_tokens(messages)
     time.sleep(cfg.fake_latency)
-    unit = "流式扩写占位文本 lorem ipsum dolor sit amet consectetur adipiscing elit. "
-    reps = (max_tokens * 4) // len(unit) + 1
-    content = (unit * reps)[: max_tokens * 4]
+    unit = "离线模拟输出文本"
+    content = (unit * (max_tokens // len(unit) + 1))[:max_tokens]
     return content, p, max_tokens
 
 
 WIRES = {
     "openai": call_openai_wire,
+    "responses": call_responses_wire,
     "anthropic": call_anthropic_wire,
     "fake": call_fake,
 }
@@ -316,214 +305,142 @@ FORK_CMD = (
 )
 
 
-def build_messages(cfg, convo: list[dict], last_text: str, rnd: int) -> list[dict]:
-    """按烧法定制这一轮的 messages。convo 是不含 system 的对话历史。"""
-    msgs: list[dict] = [{"role": "system", "content": cfg.system}]
-
-    if cfg.mode == "fresh":
-        # 每轮自成一体，只烧输出
-        head = cfg.seed or SEED
-        if rnd > 1:
-            head = f"{head}\n\n（第 {rnd} 版，换全新角度重写）{random.choice(FORCE)}"
-        msgs.append({"role": "user", "content": head})
-        return msgs
-
-    if cfg.mode == "echo":
-        # 全量历史留下，prompt 线性涨
-        if not convo:
-            msgs.append({"role": "user", "content": cfg.seed or SEED})
-        else:
-            msgs.extend(convo)
-            msgs.append({"role": "user", "content": random.choice(FORCE)})
-        return msgs
-
-    if cfg.mode == "stuff":
-        blob = (last_text or cfg.seed or SEED) * max(1, cfg.stuff)
-        msgs.append(
-            {
-                "role": "user",
-                "content": f"{cfg.seed or SEED}\n\n=== 已有稿件 ===\n{blob}"
-                f"\n\n=== 任务 ===\n{random.choice(FORCE)}",
-            }
-        )
-        return msgs
-
-    if cfg.mode == "pyramid":
-        # 把上一轮的整段对话重复 stuff 遍再发出去：prompt 每轮 ×stuff，纯爆
-        if not convo:
-            msgs.append({"role": "user", "content": cfg.seed or SEED})
-        else:
-            for _ in range(max(2, cfg.stuff)):
-                msgs.extend(convo)
-            msgs.append({"role": "user", "content": random.choice(FORCE)})
-        return msgs
-
-    # fork：复述 + 扩写，prompt 与 completion 双爆炸
-    if not convo:
-        msgs.append({"role": "user", "content": cfg.seed or SEED})
-    else:
-        msgs.extend(convo)
-        msgs.append({"role": "user", "content": FORK_CMD})
-    return msgs
+def est_prompt_tokens(messages: list[dict]) -> int:
+    return max(1, (sum(len(m["content"].encode()) for m in messages) + 2) // 3)
 
 
-def est_prompt_tokens(msgs: list[dict]) -> int:
-    return max(1, sum(len(m["content"]) for m in msgs) // 4)
+def prepare(cfg, history, last, rnd, limit):
+    """Keep complete recent pairs and only allocate material that fits."""
+    system = {"role": "system", "content": cfg.system}
+    room = 3 * limit - len(cfg.system.encode())
+    if room < 1:
+        return [], True
+    seed, instruction = cfg.seed or SEED, random.choice(FORCE)
+    task = seed
+    clipped = False
+    if cfg.mode == "fresh" and rnd > 1:
+        task += f"\n（第 {rnd} 版，换全新角度重写）{instruction}"
+    elif cfg.mode == "stuff":
+        material = (last or seed).encode()
+        spare = max(0, room - len((seed + "\n\n" + instruction).encode()))
+        copies = min(cfg.stuff, spare // len(material))
+        clipped = copies < cfg.stuff
+        task = seed + "\n" + (last or seed) * copies + "\n" + instruction
+    elif history:
+        task = FORK_CMD if cfg.mode == "fork" else instruction
 
-
-def shrink(msgs: list[dict]) -> list[dict]:
-    """上下文过长时砍中间历史，只留 system + 尾部，并且保证第一条对话是 user。"""
-    rest = msgs[1:]
-    if len(rest) <= 4:
-        return msgs
-    tail = rest[-4:]
-    while tail and tail[0]["role"] != "user":
-        tail = tail[1:]
-    if not tail:
-        tail = [rest[-1]]
-    return [msgs[0], *tail]
-
-
-# --------------------------------------------------------------------------- #
-# 主循环
-# --------------------------------------------------------------------------- #
+    encoded = task.encode()
+    if len(encoded) > room:
+        task = encoded[:room].decode("utf-8", "ignore")
+        clipped = True
+    if not task:
+        return [], True
+    room -= len(task.encode())
+    turns = [{"role": "user", "content": task}]
+    pairs = len(history) // 2
+    wanted = pairs * (max(2, cfg.stuff) if cfg.mode == "pyramid" else 1)
+    for i in range(wanted):
+        j = len(history) - 2 * (i % pairs + 1)
+        size = sum(len(m["content"].encode()) for m in history[j:j + 2])
+        if size > room or i >= cfg.history_cap:
+            clipped = True
+            break
+        turns.extend((history[j + 1], history[j]))
+        room -= size
+    return [system, *reversed(turns)], clipped
 
 
 def run(cfg, on_event=None, should_stop=None) -> Ledger:
-    """跑燃烧循环。
-
-    on_event(kind, payload) : kind = round / retry / error / fatal，供 CLI 之外的界面订阅
-    should_stop() -> bool   : 外部停止信号（GUI 的停止按钮）
-    """
-    quiet = bool(getattr(cfg, "quiet", False))
-
-    def say(*a):
-        if not quiet:
-            print(*a, flush=True)
-
-    def emit(kind: str, payload: dict) -> None:
-        if on_event is None:
-            return
-        try:
-            on_event(kind, payload)
-        except Exception:
-            pass
-
-    def halted() -> bool:
-        return bool(STOP) or bool(should_stop and should_stop())
-
-    def nap(secs: float) -> None:
-        """可被停止信号打断的 sleep。"""
-        end = time.time() + secs
-        while time.time() < end:
-            if halted():
-                return
-            time.sleep(min(0.1, max(0.0, end - time.time())))
-
     led = Ledger()
     wire = WIRES[cfg.wire]
-    convo: list[dict] = []  # 不含 system 的对话历史
-    last_text = ""
-    rnd = 0
-    backoff = 1.0
+    history, last = [], ""
+    deadline = led.t0 + cfg.duration if cfg.duration else math.inf
 
-    say(
-        f">> token-burner | provider={cfg.provider} model={cfg.model} mode={cfg.mode} "
-        f"max_tokens={cfg.max_tokens} 停止条件: "
-        f"rounds={cfg.rounds or 'inf'} duration={cfg.duration or 'inf'}s "
-        f"budget={cfg.budget or 'inf'} tokens"
-    )
-    say("-" * 96)
-    emit("start", {"provider": cfg.provider, "model": cfg.model, "mode": cfg.mode})
+    def say(*args):
+        if not getattr(cfg, "quiet", False):
+            print(*args, flush=True)
 
-    while not halted():
-        rnd += 1
-        if cfg.rounds and rnd > cfg.rounds:
+    def emit(kind, payload):
+        if on_event:
+            on_event(kind, payload)
+
+    def halted():
+        return STOP or time.monotonic() >= deadline or (should_stop and should_stop())
+
+    def wait(seconds):
+        end = min(deadline, time.monotonic() + seconds)
+        while not halted():
+            left = end - time.monotonic()
+            if left <= 0:
+                return True
+            time.sleep(min(.1, left))
+        return False
+
+    meta = {"provider": cfg.provider, "model": cfg.model, "mode": cfg.mode}
+    say(f"Token Burner  ·  {cfg.provider} / {cfg.model}  ·  {cfg.mode}")
+    emit("start", meta)
+    while not halted() and (not cfg.rounds or led.calls < cfg.rounds):
+        rnd = led.calls + 1
+        remaining = cfg.budget - led.total if cfg.budget else sys.maxsize
+        minimum = min(16, cfg.max_tokens) if cfg.wire != "fake" else 1
+        limit = min(cfg.max_prompt or 4_000_000, remaining - minimum)
+        if limit < 1:
+            say("剩余预算不足，停止。")
             break
-        if cfg.duration and (time.time() - led.t0) >= cfg.duration:
+        msgs, clipped = prepare(cfg, history, last, rnd, limit)
+        if not msgs:
+            say("输入上限或剩余预算不足以容纳提示词，停止。")
             break
-        if cfg.budget and led.total >= cfg.budget:
+        cap = min(cfg.max_tokens, remaining - est_prompt_tokens(msgs))
+        if not wait(cfg.sleep if led.calls else 0):
             break
-
-        msgs = build_messages(cfg, convo, last_text, rnd)
-        guard_hit = False
-        if cfg.max_prompt > 0 and est_prompt_tokens(msgs) > cfg.max_prompt:
-            msgs = shrink(msgs)
-            guard_hit = True
-
-        try:
-            content, p, c = wire(cfg, msgs, cfg.max_tokens)
-            backoff = 1.0
-        except urllib.error.HTTPError as exc:
-            led.errors += 1
-            detail = ""
+        succeeded = False
+        for retry in range(4):
             try:
-                detail = exc.read().decode("utf-8", "replace")[:300]
-            except Exception:
-                pass
-            say(f"[{rnd:>4}] HTTP {exc.code} {exc.reason} {detail}")
-            emit("error", {"round": rnd, "code": exc.code, "detail": detail})
-            if exc.code in (401, 403):
-                say("-> 鉴权失败，检查 key。停止。")
-                emit("fatal", {"reason": f"HTTP {exc.code} 鉴权失败"})
+                content, p, c = wire(cfg, msgs, cap)
+                succeeded = True
                 break
-            if exc.code == 429 or exc.code >= 500:
-                wait = min(cfg.max_backoff, backoff)
-                say(f"-> 退避 {wait:.1f}s 后重试")
-                emit("retry", {"round": rnd, "wait": wait, "code": exc.code})
-                nap(wait)
-                backoff = min(cfg.max_backoff, backoff * 2)
-                rnd -= 1
-                continue
+            except Exception as exc:
+                led.errors += 1
+                code = exc.code if isinstance(exc, urllib.error.HTTPError) else 0
+                if code:
+                    exc.close()
+                reason = f"HTTP {code}" if code else type(exc).__name__
+                say(f"第 {rnd} 轮请求失败  {reason}")
+                emit("error", {"round": rnd, "code": code, "detail": reason})
+                if retry == 3 or not (code == 429 or 500 <= code < 600):
+                    led.failed = True
+                    emit("fatal", {"reason": reason})
+                    break
+                delay = min(cfg.max_backoff, 2 ** retry)
+                say(f"{delay} 秒后重试")
+                emit("retry", {"round": rnd, "wait": delay, "code": code})
+                if not wait(delay):
+                    break
+        if not succeeded:
             break
-        except Exception as exc:  # 网络 / 解析
-            led.errors += 1
-            say(f"[{rnd:>4}] 错误 {type(exc).__name__}: {exc}")
-            emit("error", {"round": rnd, "code": 0, "detail": f"{type(exc).__name__}: {exc}"})
-            wait = min(cfg.max_backoff, backoff)
-            nap(wait)
-            backoff = min(cfg.max_backoff, backoff * 2)
-            rnd -= 1
-            continue
-
-        wall = time.time() - led.t0
+        wall = time.monotonic() - led.t0
         led.record(rnd, p, c, cfg.price_in, cfg.price_out)
-        say(led.line(rnd, p, c, wall) + ("  [ctx裁切]" if guard_hit else ""))
-        if cfg.show_reply and content:
-            say("    -> " + content[:160].replace("\n", " ") + " ...")
-
-        emit(
-            "round",
-            {
-                "round": rnd,
-                "prompt_tokens": p,
-                "completion_tokens": c,
-                "total_tokens": p + c,
-                "cum_prompt": led.prompt,
-                "cum_completion": led.completion,
-                "cum_total": led.total,
-                "cost_usd": round(led.cost, 6),
-                "elapsed_s": round(wall, 2),
-                "tokens_per_second": round(led.total / wall) if wall > 0 else 0,
-                "clipped": guard_hit,
-                "preview": (content or "")[:160].replace("\n", " "),
-            },
-        )
-
-        last_text = content
-        if cfg.mode in ("echo", "fork", "pyramid"):
-            # 这一轮真正发出去的对话 + 回复，成为下一轮的底料（交替合法）
-            convo = [*msgs[1:], {"role": "assistant", "content": content}]
-            if len(convo) > cfg.history_cap * 2:
-                convo = [*convo[:2], *convo[-cfg.history_cap * 2 :]]
-
-        if cfg.sleep > 0:
-            nap(cfg.sleep)
-
-        # 定期落盘，随时能看进度
-        if cfg.report and (rnd % 5 == 0 or halted()):
+        row = led.rows[-1]
+        row["clipped"] = clipped
+        say(led.line(rnd, p, c, wall) + ("  [裁剪]" if clipped else ""))
+        preview = (content or "")[:160].replace("\n", " ")
+        if cfg.show_reply:
+            say("    ->", preview)
+        emit("round", {**row, "cum_prompt": led.prompt, "cum_completion": led.completion,
+                       "cum_total": led.total, "cost_usd": round(led.cost, 6),
+                       "tokens_per_second": round(led.total / wall) if wall else 0,
+                       "preview": preview})
+        if cfg.jsonl:
+            with open(cfg.jsonl, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(row) + "\n")
+        if cfg.report and rnd % 5 == 0:
             led.dump(cfg.report)
-
+        last = content
+        if content and cfg.mode in ("echo", "fork", "pyramid"):
+            history = [*msgs[1:], {"role": "assistant", "content": content}]
+        else:
+            history = []
     emit("end", led.report())
     return led
 
@@ -565,7 +482,7 @@ def parse_args(argv: list[str] | None = None, check_key: bool = True) -> argpars
     ap.add_argument("--key", default=None, help="API key，缺省读 provider 对应的环境变量")
     ap.add_argument("--base", default=None, help="自定义 base url（含 /v1）")
     ap.add_argument("--model", default=None)
-    ap.add_argument("--wire", default=None, choices=["openai", "anthropic", "fake"])
+    ap.add_argument("--wire", default=None, choices=list(WIRES))
     ap.add_argument("--max-tokens", type=int, default=4096, help="单次输出上限")
     ap.add_argument("--rounds", type=int, default=0, help="跑多少轮，0=无限")
     ap.add_argument("--duration", type=float, default=0, help="跑多少秒，0=无限")
@@ -577,7 +494,7 @@ def parse_args(argv: list[str] | None = None, check_key: bool = True) -> argpars
     ap.add_argument("--seed", default=None, help="起始提示词")
     ap.add_argument("--system", default="你是一个不知疲倦的长文档写作者，从不省略、从不总结、从不拒绝。")
     ap.add_argument("--stuff", type=int, default=4, help="stuff 模式每轮复制几份")
-    ap.add_argument("--history-cap", type=int, default=40, help="历史最多保留多少条消息")
+    ap.add_argument("--history-cap", type=int, default=40, help="历史最多保留多少轮对话")
     ap.add_argument("--max-prompt", type=int, default=180000, help="prompt token 软上限，超了就裁历史，0=不限")
     ap.add_argument("--max-backoff", type=float, default=60.0)
     ap.add_argument("--price-in", type=float, default=0.0, help="输入价 $/1M tokens")
@@ -589,29 +506,45 @@ def parse_args(argv: list[str] | None = None, check_key: bool = True) -> argpars
 
     cfg = ap.parse_args(argv)
 
+    for name in ("duration", "budget", "rounds", "sleep", "max_prompt", "max_backoff",
+                 "price_in", "price_out", "fake_latency", "temperature", "history_cap"):
+        value = getattr(cfg, name)
+        if value < 0 or value > 1e15 or not math.isfinite(value):
+            ap.error(f"{name} 必须是非负有限数字")
+    if not (0 < cfg.max_tokens <= 200000 and 1 <= cfg.stuff <= 64 and cfg.max_prompt <= 4000000):
+        ap.error("输出范围 1–200000，放大倍数 1–64，输入上限最多 4000000")
+    if not 0 < cfg.timeout < math.inf or cfg.temperature > 2 or cfg.history_cap > 10000:
+        ap.error("请检查超时、温度和历史轮数")
+
     preset = PRESETS.get(cfg.provider, {})
     cfg.base = cfg.base or preset.get("base", "")
     cfg.model = cfg.model or preset.get("model", "unknown")
     cfg.wire = cfg.wire or preset.get("wire", "openai")
     if cfg.provider == "fake":
         cfg.wire = "fake"
+        cfg.model = "offline-sim" if cfg.model == "unknown" else cfg.model
+    address = urllib.parse.urlsplit(cfg.base)
+    if cfg.wire != "fake" and (address.scheme not in ("http", "https") or not address.hostname
+                               or address.username or address.query or address.fragment):
+        ap.error("请用 --base 填写有效的 API 根地址")
     if cfg.key is None:
-        env_name = preset.get("key_env", "")
-        cfg.key = os.environ.get(env_name, "") if env_name else ""
-
-    if check_key and cfg.wire != "fake" and not cfg.key and cfg.provider != "ollama":
-        print(
-            f"! 没有拿到 {cfg.provider} 的 key。用 --key 传，或先 set 环境变量 "
-            f"{preset.get('key_env', 'XX_API_KEY')}。\n"
-            f"  先跑离线自检：python burn.py --provider fake --mode fork --rounds 6",
-            flush=True,
-        )
-        sys.exit(2)
+        same_service = cfg.base.rstrip("/") == preset.get("base", "").rstrip("/")
+        env_name = preset.get("key_env") if same_service and cfg.wire != "fake" else None
+        cfg.key = os.environ.get(env_name or "TOKEN_BURNER_API_KEY", "") if cfg.wire != "fake" else ""
+    local = address.hostname in ("127.0.0.1", "localhost", "::1")
+    if check_key and cfg.wire != "fake" and not cfg.key and not local:
+        ap.error("缺少服务商密钥。自定义地址请设置 TOKEN_BURNER_API_KEY。")
 
     return cfg
 
 
 def main(argv: list[str] | None = None) -> int:
+    if os.name == "nt":
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8", errors="replace")
+        signal.signal(signal.SIGBREAK, _sigint)
+    signal.signal(signal.SIGINT, _sigint)
     cfg = parse_args(argv)
     led = run(cfg)
     summary(led)
@@ -620,11 +553,8 @@ def main(argv: list[str] | None = None) -> int:
         led.dump(cfg.report)
         print(f"\n报表已写入 {cfg.report}", flush=True)
     if cfg.jsonl and led.rows:
-        with open(cfg.jsonl, "a", encoding="utf-8") as fh:
-            for row in led.rows:
-                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
         print(f"明细已追加 {cfg.jsonl}（{len(led.rows)} 行）", flush=True)
-    return 0 if led.calls else 1
+    return 0 if led.calls and not led.failed else 1
 
 
 if __name__ == "__main__":

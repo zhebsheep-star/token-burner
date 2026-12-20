@@ -3,8 +3,8 @@
 MAINICON ICON "icon.ico"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 1,0,0,0
- PRODUCTVERSION 1,0,0,0
+ FILEVERSION 3,0,0,0
+ PRODUCTVERSION 3,0,0,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS 0x40004L
@@ -16,12 +16,12 @@ BEGIN
         BLOCK "080404b0"
         BEGIN
             VALUE "CompanyName", "Token Burner"
-            VALUE "FileDescription", "Token Burner - 单纯消耗 token 的串行燃烧器"
-            VALUE "FileVersion", "1.0.0.0"
+            VALUE "FileDescription", "Token Burner - Token usage monitor"
+            VALUE "FileVersion", "3.0.0.0"
             VALUE "InternalName", "TokenBurner"
             VALUE "OriginalFilename", "TokenBurner.exe"
             VALUE "ProductName", "Token Burner"
-            VALUE "ProductVersion", "1.0.0.0"
+            VALUE "ProductVersion", "3.0.0.0"
         END
     END
     BLOCK "VarFileInfo"
@@ -29,3 +29,4 @@ BEGIN
         VALUE "Translation", 0x804, 1200
     END
 END
+

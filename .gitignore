@@ -19,3 +19,12 @@ app.res
 # Python
 __pycache__/
 *.pyc
+
+.local-backup/
+cpp/*.exe
+cpp/*.o
+cpp/*.png.tmp
+*.csv
+*-test.png
+*.log
+tokenburner-v3.ini.*.tmp
